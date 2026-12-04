@@ -354,7 +354,8 @@ public class ChatXMLPromptParser {
                 }
             }
         } catch (IOException | XMLStreamException | IllegalArgumentException e) {
-            LOGGER.error(SemanticKernelResources.getString("error.parsing.prompt"), e);
+            throw new SKException(
+                SemanticKernelResources.getString("error.parsing.prompt"), e);
         }
         return chatPromptParseVisitor;
     }
