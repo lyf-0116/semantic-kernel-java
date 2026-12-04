@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.semantickernel.exceptions.SKException;
 import com.microsoft.semantickernel.localization.SemanticKernelResources;
 import com.microsoft.semantickernel.orchestration.ToolCallBehavior;
+import com.microsoft.semantickernel.services.chatcompletion.AuthorRole;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -82,11 +83,6 @@ public class ChatXMLPromptParser {
 
     private static <T> ChatPromptParseVisitor<T> getChatRequestMessages(String prompt,
         ChatPromptParseVisitor<T> chatPromptParseVisitor) {
-
-        // TODO: XML parsing should be done as a chain of XMLEvent handlers.
-        // If one handler does not recognize the element, it should pass it to the next handler.
-        // In this way, we can avoid parsing the whole prompt twice and easily extend the parsing logic.
-
         try (InputStream is = new ByteArrayInputStream(prompt.getBytes(StandardCharsets.UTF_8))) {
             XMLInputFactory factory = createXMLInputFactory();
             XMLEventReader reader = factory.createXMLEventReader(is);
@@ -95,9 +91,8 @@ public class ChatXMLPromptParser {
                 if (event.isStartElement()) {
                     String name = getElementName(event);
                     if (name.equals("message")) {
-                        String role = getAttributeValue(event, "role");
-                        String content = reader.getElementText();
-                        chatPromptParseVisitor = chatPromptParseVisitor.addMessage(role, content);
+                        ChatPromptMessage message = readMessage(reader, event.asStartElement());
+                        chatPromptParseVisitor = chatPromptParseVisitor.addMessage(message);
                     }
                 }
             }
@@ -105,6 +100,137 @@ public class ChatXMLPromptParser {
             throw new SKException("Failed to parse messages");
         }
         return chatPromptParseVisitor;
+    }
+
+    private static ChatPromptMessage readMessage(
+        XMLEventReader reader,
+        StartElement messageElement) throws XMLStreamException {
+        AuthorRole role = parseAuthorRole(getAttributeValue(messageElement, "role"));
+        String messageId = getAttributeValue(messageElement, "id");
+        String toolCallId = firstAttribute(messageElement,
+            "tool-call-id", "toolCallId", "tool_call_id");
+        if (toolCallId.isEmpty()) {
+            toolCallId = messageId;
+        }
+        if (role == AuthorRole.TOOL && toolCallId.isEmpty()) {
+            throw new SKException("Tool message is missing a tool call id");
+        }
+
+        StringBuilder content = new StringBuilder();
+        List<ChatPromptFunctionCall> functionCalls = new ArrayList<>();
+        FunctionCallBuilder activeFunctionCall = null;
+        int depth = 1;
+
+        while (depth > 0 && reader.hasNext()) {
+            XMLEvent event = reader.nextEvent();
+            if (event.isCharacters()) {
+                String data = event.asCharacters().getData();
+                if (activeFunctionCall != null) {
+                    activeFunctionCall.arguments.append(data);
+                } else {
+                    content.append(data);
+                }
+            } else if (event.isStartElement()) {
+                depth++;
+                StartElement element = event.asStartElement();
+                if (isFunctionCallElement(getElementName(element))) {
+                    activeFunctionCall = new FunctionCallBuilder(
+                        firstAttribute(element, "id", "call-id", "callId"),
+                        firstAttribute(element, "name", "function-name", "functionName"),
+                        firstAttribute(element, "plugin-name", "pluginName", "plugin"),
+                        firstAttribute(element, "arguments", "args", "call-arguments",
+                            "callArguments"));
+                }
+            } else if (event.isEndElement()) {
+                depth--;
+                String elementName = getElementName(event);
+                if (activeFunctionCall != null && isFunctionCallElement(elementName)) {
+                    functionCalls.add(activeFunctionCall.build());
+                    activeFunctionCall = null;
+                }
+            }
+        }
+
+        String legacyFunctionName = getAttributeValue(messageElement, "name");
+        if (role == AuthorRole.ASSISTANT && !legacyFunctionName.isEmpty()) {
+            String legacyArguments = getAttributeValue(messageElement, "arguments");
+            functionCalls.add(new ChatPromptFunctionCall(
+                emptyToNull(messageId),
+                legacyFunctionName,
+                emptyToNull(getAttributeValue(messageElement, "plugin-name")),
+                legacyArguments.isEmpty() ? null : legacyArguments));
+        }
+
+        return new ChatPromptMessage(
+            role,
+            content.toString(),
+            emptyToNull(toolCallId),
+            functionCalls);
+    }
+
+    private static AuthorRole parseAuthorRole(String role) {
+        if (role == null || role.trim().isEmpty()) {
+            throw new SKException("Message role is missing");
+        }
+        try {
+            return AuthorRole.valueOf(role.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new SKException("Unknown author role: " + role, e);
+        }
+    }
+
+    private static boolean isFunctionCallElement(String elementName) {
+        return "function_call".equals(elementName)
+            || "function-call".equals(elementName)
+            || "functionCall".equals(elementName)
+            || "tool_call".equals(elementName)
+            || "tool-call".equals(elementName)
+            || "call".equals(elementName);
+    }
+
+    private static String firstAttribute(StartElement element, String... attributeNames) {
+        for (String attributeName : attributeNames) {
+            String value = getAttributeValue(element, attributeName);
+            if (!value.isEmpty()) {
+                return value;
+            }
+        }
+        return "";
+    }
+
+    @Nullable
+    private static String emptyToNull(String value) {
+        return value == null || value.isEmpty() ? null : value;
+    }
+
+    private static final class FunctionCallBuilder {
+
+        private final String id;
+        private final String name;
+        private final String pluginName;
+        private final StringBuilder arguments;
+
+        private FunctionCallBuilder(
+            String id,
+            String name,
+            String pluginName,
+            String arguments) {
+            this.id = id;
+            this.name = name;
+            this.pluginName = pluginName;
+            this.arguments = new StringBuilder(arguments == null ? "" : arguments);
+        }
+
+        private ChatPromptFunctionCall build() {
+            if (name == null || name.isEmpty()) {
+                throw new SKException("Function call is missing a name");
+            }
+            return new ChatPromptFunctionCall(
+                emptyToNull(id),
+                name,
+                emptyToNull(pluginName),
+                arguments.length() == 0 ? null : arguments.toString());
+        }
     }
 
     private static class FunctionDefinition {
